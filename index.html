@@ -111,6 +111,23 @@ html,body{width:100%;height:100%;overflow:hidden;font-family:'Afacad Flux',sans-
 }
 #status.hidden{opacity:0}
 
+/* ── Route-fout (met opnieuw-knop) ─────────────────────── */
+#route-error{
+  position:fixed;left:16px;right:88px;bottom:calc(24px + env(safe-area-inset-bottom, 0px));
+  z-index:200;
+  display:flex;align-items:center;justify-content:space-between;gap:12px;
+  min-height:52px;padding:0 6px 0 18px;
+  background:var(--surface);border:1.5px solid var(--orange);border-radius:26px;
+  font-size:15px;font-weight:700;color:var(--white);
+  box-shadow:0 2px 12px rgba(0,0,0,0.4);
+}
+#route-error.hidden{display:none}
+#route-error button{
+  min-height:48px;min-width:48px;padding:0 20px;border:none;border-radius:24px;
+  background:var(--orange);color:var(--dark);
+  font-family:inherit;font-size:15px;font-weight:900;cursor:pointer;
+}
+
 /* ── Loading overlay ───────────────────────────────────── */
 #loading{
   position:fixed;inset:0;z-index:9999;
@@ -187,6 +204,11 @@ html,body{width:100%;height:100%;overflow:hidden;font-family:'Afacad Flux',sans-
 
 <div id="status" class="hidden"></div>
 
+<div id="route-error" class="hidden">
+  <span>Route niet berekend</span>
+  <button onclick="retryFailedRoutes()">Opnieuw</button>
+</div>
+
 <script>
 // ─── Kaartbibliotheken aanwezig? ──────────────────────────
 // Zo niet: toon een duidelijke melding in plaats van een eindeloze spinner.
@@ -228,7 +250,9 @@ L.control.scale({ position:'bottomright', imperial:false, maxWidth:100 }).addTo(
 
 // ─── State ────────────────────────────────────────────────
 let userPos = null, userMarker = null;
-let selectedNodes = [], routePolylines = [], totalDistance = 0;
+// segments[i] hoort bij selectedNodes[i]: de etappe naar dat knooppunt.
+// status: 'none' (geen startpunt), 'pending', 'ok' of 'failed'
+let selectedNodes = [], segments = [];
 
 // ─── Clusters ─────────────────────────────────────────────
 function roundedCount(n){
@@ -379,35 +403,20 @@ async function selectNode(node){
     );
   }
 
-  if(from){
-    showStatus('Route berekenen...');
-    const coords = await fetchRoute(from,{lat:node.lat,lon:node.lon});
-    if(coords){
-      const d = coords.reduce((s,c,i)=>i===0?0:s+haversine(coords[i-1],c),0);
-      totalDistance += d;
-      routePolylines.push(
-        L.polyline(coords,{color:'#FF7A00',weight:5,opacity:0.9,lineJoin:'round',lineCap:'round'}).addTo(map)
-      );
-    }
-    hideStatus();
-  }
+  const seg = {from, to:{lat:node.lat,lon:node.lon}, line:null, distance:0, status:from?'pending':'none'};
+  segments.push(seg);
   updateSummary();
+  if(from) await calculateSegment(seg);
 }
 
 function deselectIfLast(node){
   if(!selectedNodes.length) return;
   if(selectedNodes[selectedNodes.length-1].key!==node.key) return;
   selectedNodes.pop();
+  removeSegment(segments.pop());
   const entry = nodeCache.get(node.key);
   if(entry?.selMarker){ selectedLayer.removeLayer(entry.selMarker); delete entry.selMarker; }
   if(entry?.marker) clusterGroup.addLayer(entry.marker);
-  if(routePolylines.length){
-    const pl = routePolylines.pop();
-    const lls = pl.getLatLngs();
-    const d = lls.reduce((s,c,i)=>i===0?0:s+haversine([lls[i-1].lat,lls[i-1].lng],[c.lat,c.lng]),0);
-    totalDistance = Math.max(0,totalDistance-d);
-    map.removeLayer(pl);
-  }
   if(selectedNodes.length){
     const nl = selectedNodes[selectedNodes.length-1];
     const ne = nodeCache.get(nl.key);
@@ -419,19 +428,86 @@ function deselectIfLast(node){
 }
 
 // ─── Routing ──────────────────────────────────────────────
-async function fetchRoute(from,to){
+const ROUTE_TIMEOUT_MS = 15000;
+const ROUTE_RETRY_DELAY_MS = 800;
+
+async function fetchRouteOnce(from,to){
   const url=`https://brouter.de/brouter?lonlats=${from.lon},${from.lat}|${to.lon},${to.lat}&profile=trekking&alternativeidx=0&format=geojson`;
+  const ctrl = new AbortController();
+  const timer = setTimeout(()=>ctrl.abort(), ROUTE_TIMEOUT_MS);
   try{
-    const res=await fetch(url), data=await res.json();
-    if(data.features?.[0]) return data.features[0].geometry.coordinates.map(c=>[c[1],c[0]]);
-  }catch(e){}
-  return [[from.lat,from.lon],[to.lat,to.lon]];
+    const res = await fetch(url,{signal:ctrl.signal});
+    if(!res.ok) throw new Error('HTTP '+res.status);
+    const data = await res.json();
+    const coords = data.features?.[0]?.geometry?.coordinates;
+    if(!coords || coords.length<2) throw new Error('geen route in antwoord');
+    return coords.map(c=>[c[1],c[0]]);
+  } finally { clearTimeout(timer); }
+}
+
+// Geeft de coördinaten van de route, of null als berekenen (ook na een nieuwe poging) mislukt.
+// Er is bewust geen terugval op een rechte lijn: die zou een onjuiste route als echt tonen.
+async function fetchRoute(from,to){
+  for(let attempt=1; attempt<=2; attempt++){
+    try{ return await fetchRouteOnce(from,to); }
+    catch(e){
+      console.warn(`BRouter poging ${attempt} mislukt:`, e.message);
+      if(attempt<2) await new Promise(r=>setTimeout(r,ROUTE_RETRY_DELAY_MS));
+    }
+  }
+  return null;
+}
+
+function pathLength(coords){
+  return coords.reduce((s,c,i)=>i===0?0:s+haversine(coords[i-1],c),0);
+}
+
+function routeLineStyle(ok){
+  return ok
+    ? {color:'#FF7A00',weight:5,opacity:0.9,lineJoin:'round',lineCap:'round'}
+    : {color:'#6B7280',weight:4,opacity:0.9,dashArray:'2 10',lineCap:'round'};
+}
+
+function removeSegment(seg){
+  if(seg?.line) map.removeLayer(seg.line);
+}
+
+function hasPendingSegments(){ return segments.some(s=>s.status==='pending'); }
+
+async function calculateSegment(seg){
+  seg.status = 'pending';
+  showStatus('Route berekenen...');
+  updateSummary();
+  const coords = await fetchRoute(seg.from, seg.to);
+  if(!segments.includes(seg)) return;   // knooppunt is intussen gedeselecteerd
+  removeSegment(seg);
+  if(coords){
+    seg.status = 'ok';
+    seg.distance = pathLength(coords);
+    seg.line = L.polyline(coords, routeLineStyle(true)).addTo(map);
+  } else {
+    seg.status = 'failed';
+    seg.distance = 0;
+    seg.line = L.polyline([[seg.from.lat,seg.from.lon],[seg.to.lat,seg.to.lon]], routeLineStyle(false)).addTo(map);
+  }
+  if(!hasPendingSegments()) hideStatus();
+  updateSummary();
+}
+
+function retryFailedRoutes(){
+  return Promise.all(segments.filter(s=>s.status==='failed').map(calculateSegment));
+}
+
+function totalDistance(){
+  return segments.reduce((s,seg)=>s+seg.distance,0);
 }
 
 // ─── Summary ──────────────────────────────────────────────
 function updateSummary(){
   const chips = document.getElementById('summary-chips');
   const label = document.getElementById('stat-label');
+  const failed = segments.some(s=>s.status==='failed');
+  document.getElementById('route-error').classList.toggle('hidden', !failed);
 
   if(selectedNodes.length===0){
     label.textContent = '0 nodes | 0 km';
@@ -440,7 +516,7 @@ function updateSummary(){
     return;
   }
 
-  label.textContent = `${selectedNodes.length} nodes | ${fmtDist(totalDistance)}`;
+  label.textContent = `${selectedNodes.length} nodes | ${fmtDist(totalDistance())}${failed?' (onvolledig)':''}`;
   chips.innerHTML = selectedNodes.map((n,i)=>{
     const isLast = i===selectedNodes.length-1;
     const line   = !isLast ? '<div class="chip-line"></div>' : '';
