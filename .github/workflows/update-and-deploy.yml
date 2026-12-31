@@ -1,0 +1,70 @@
+# Werkt nodes.json elke week bij (met dezelfde controles als lokaal) en publiceert de site.
+# Pagina's van een commit door deze workflow worden niet automatisch gebouwd door GitHub Pages,
+# daarom deployt deze workflow de site zelf. Zet daarvoor Settings > Pages > Source op "GitHub Actions".
+
+name: Update nodes en deploy
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '17 3 * * 0'      # elke zondag 03:17 UTC
+  workflow_dispatch:           # handmatig starten via het tabblad Actions
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  update-data:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # Faalt (en laat nodes.json ongemoeid) als de controles in fetch-nodes.js niet slagen.
+      - name: Knooppunten ophalen
+        run: node fetch-nodes.js
+      - name: Gewijzigde data committen
+        run: |
+          if git diff --quiet -- nodes.json; then
+            echo "Geen wijzigingen in nodes.json"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add nodes.json
+          git commit -m "Update nodes.json (automatisch)"
+          git push
+
+  deploy:
+    needs: update-data
+    # Draait ook als update-data is overgeslagen (push), maar niet als het ophalen mislukte:
+    # dan blijft de laatste goede versie van de site staan.
+    if: ${{ !cancelled() && (needs.update-data.result == 'success' || needs.update-data.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Sitefolder samenstellen
+        run: |
+          mkdir _site
+          tar --exclude='./.git' --exclude='./.github' --exclude='./_site' \
+              --exclude='./fetch-*.js' --exclude='./probe-*.js' -cf - . | tar -xf - -C _site
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v4

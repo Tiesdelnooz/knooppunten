@@ -243,12 +243,18 @@ async function main() {
 
   const nodes = buildGroups(valid);
 
-  const problems = validate(nodes, force ? null : loadPrevious());
+  const previous = loadPrevious();
+  const problems = validate(nodes, force ? null : previous);
   if (problems.length) {
     console.error('\nControle mislukt, nodes.json is NIET aangepast:');
     problems.forEach(p => console.error('  - ' + p));
     console.error('\nProbeer het later opnieuw. Alleen als je zeker weet dat de nieuwe data klopt: node fetch-nodes.js --force');
     process.exit(1);
+  }
+
+  if (previous && JSON.stringify(previous) === JSON.stringify(nodes)) {
+    console.log('\nGeen wijzigingen ten opzichte van de vorige versie; nodes.json blijft zoals hij is.');
+    return;
   }
 
   const json = JSON.stringify({ generated: new Date().toISOString(), count: nodes.length, nodes });
